@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<title>대중교통 전염병 시뮬레이션 — 안정화</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  :root{ --bg:#0f1115; --txt:#eaeef5; --green:#4caf50; --red:#f44336; }
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--txt);font:14px/1.4 ui-sans-serif,system-ui}
+  svg{width:100vw;height:100vh;display:block}
+  #clock{position:fixed;top:10px;left:10px;font-size:18px;color:#fff;z-index:10}
+</style>
+</head>
+<body>
+<svg id="game" aria-hidden="true"></svg>
+<div id="clock"></div>
+<script>
+(function(){
+  const svg = document.getElementById('game');
+  const W = ()=>window.innerWidth;
+  const H = ()=>window.innerHeight;
+
+  const POPULATION = 700;
+  const INITIAL_INFECTED = 1;
+  const CELL_SIZE = 12;
+  const DAY_MS = 60000; // simulation day length in ms (1 minute = 24 hours)
+
+  let hosts = [];
+  let rafId = null;
+  let lastTime = performance.now();
+  let simStart = performance.now();
+  let nextGather = simStart + 10000; // first gather after 10s
+
+  function createSVGElement(tag){ return document.createElementNS('http://www.w3.org/2000/svg', tag); }
+
+  class Host{
+    constructor(id){
+      this.id = id;
+      this.x = Math.random()*W();
+      this.y = Math.random()*H();
+      this.state = 'healthy';
+      this.radius = 2;
+      this.speed = 0.9 + Math.random()*0.8;
+      this._fill = null;
+      this.gatherUntil = 0;
+
+      this.el = createSVGElement('circle');
+      this.el.setAttribute('r', this.radius);
+      this.el.setAttribute('cx', this.x);
+      this.el.setAttribute('cy', this.y);
+      this.el.setAttribute('fill', 'green');
+      svg.appendChild(this.el);
+
+      this.home = {x: this.x, y: this.y};
+      this.work = {x: Math.random()*W(), y: Math.random()*H()};
+      this.destX = this.x;
+      this.destY = this.y;
+      this.gatherUntil = 0;
+    }
+
+    setDestination(x,y){ this.destX = Math.max(0, Math.min(W(), x)); this.destY = Math.max(0, Math.min(H(), y)); }
+
+    setNewDestination(){ this.setDestination(this.x + (Math.random()-0.5)*100, this.y + (Math.random()-0.5)*100); }
+
+    step(dt){
+      const dx = this.destX - this.x;
+      const dy = this.destY - this.y;
+      const d = Math.hypot(dx,dy);
+      if(d < 1){ if(Math.random()<0.01) this.setNewDestination(); return; }
+      const move = Math.min(d, this.speed * dt * 0.06);
+      this.x += (dx/d)*move;
+      this.y += (dy/d)*move;
+    }
+
+    commit(){
+      const fill = this.state==='healthy' ? 'green' : 'red';
+      if(fill !== this._fill){ this.el.setAttribute('fill', fill); this._fill = fill; }
+      this.el.setAttribute('cx', this.x);
+      this.el.setAttribute('cy', this.y);
+    }
+  }
+
+  function buildHosts(){
+    hosts = new Array(POPULATION);
+    for(let i=0;i<POPULATION;i++) hosts[i] = new Host(i);
+    for(let k=0;k<Math.min(INITIAL_INFECTED, hosts.length); k++){
+      const idx = Math.floor(Math.random() * hosts.length);
+      hosts[idx].state = 'infected';
+    }
+  }
+
+  function buildGrid(){
+    const grid = new Map();
+    for(const h of hosts){
+      if(h.state==='dead') continue;
+      const cx = Math.floor(h.x / CELL_SIZE);
+      const cy = Math.floor(h.y / CELL_SIZE);
+      const key = cx + ',' + cy;
+      const arr = grid.get(key);
+      if(arr) arr.push(h); else grid.set(key, [h]);
+    }
+    return grid;
+  }
+
+  function neighborKeys(cx,cy){
+    const keys = [];
+    for(let dx=-1; dx<=1; dx++) for(let dy=-1; dy<=1; dy++) keys.push((cx+dx)+','+(cy+dy));
+    return keys;
+  }
+
+  function checkContacts(){
+    const grid = buildGrid();
+    for(const [key,cells] of grid.entries()){
+      const [cx,cy] = key.split(',').map(Number);
+      const neigh = neighborKeys(cx,cy);
+      for(const nk of neigh){
+        const list = grid.get(nk);
+        if(!list) continue;
+        for(let i=0;i<list.length;i++){
+          for(let j=i+1;j<list.length;j++){
+            const a = list[i], b = list[j];
+            const d = Math.hypot(a.x-b.x,a.y-b.y);
+            if(a.state==='infected' && b.state==='healthy'){
+              if(d <= 5){ if(Math.random() < 0.2) b.state = 'infected'; }
+              else if(d <= 8){ if(Math.random() < 0.03) b.state = 'infected'; }
+            } else if(b.state==='infected' && a.state==='healthy'){
+              if(d <= 5){ if(Math.random() < 0.2) a.state = 'infected'; }
+              else if(d <= 8){ if(Math.random() < 0.03) a.state = 'infected'; }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  function triggerGather(now){
+    const gx = Math.random()*W();
+    const gy = Math.random()*H();
+    const size = Math.random()<0.7 ? (3+Math.floor(Math.random()*2)) : 20;
+    const duration = 120000 + Math.random()*180000; // 2-5 min
+    const picks = [...hosts].sort(()=>Math.random()-0.5).slice(0,size);
+    for(const p of picks){ p.setDestination(gx, gy); p.gatherUntil = now + duration; }
+    nextGather = now + (300000 + Math.random()*600000); // 5-15 min
+  }
+
+  function formatHour(minFrac){
+    const h = Math.floor(minFrac/60)%24;
+    const m = Math.floor(minFrac%60);
+    return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0');
+  }
+
+  function updateClock(now){
+    const t = (now - simStart) % DAY_MS;
+    const minutes = (t / DAY_MS) * 24 * 60; // minutes into the day
+    document.getElementById('clock').textContent = formatHour(minutes);
+  }
+
+  function coughAt(target){
+    const maxR = 10;
+    for(const h of hosts){
+      if(h.state==='healthy'){
+        const d2 = Math.hypot(h.x-target.x, h.y-target.y);
+        if(d2 <= maxR){
+          const p = 0.9 - 0.8*(d2/maxR);
+          if(Math.random() < p) h.state='infected';
+        }
+      }
+    }
+    target.el.setAttribute('fill','yellow');
+    setTimeout(()=>target.el.setAttribute('fill','red'),200);
+  }
+
+  // selection buffer: enter to confirm index of infected (based on infected-sorted order)
+  let selectedInfected = null;
+  let digitBuffer = "";
+  window.addEventListener('keydown', (e)=>{
+    if(/^[0-9]$/.test(e.key)){
+      digitBuffer += e.key;
+    } else if(e.key === 'Enter'){
+      if(digitBuffer.length > 0){
+        const idx = Number(digitBuffer);
+        const infs = hosts.filter(h=>h.state==='infected').sort((a,b)=>a.id-b.id);
+        if(idx >=0 && idx < infs.length) selectedInfected = infs[idx];
+        digitBuffer = "";
+      }
+    }
+  });
+
+  // click to cough nearest infected at click
+  svg.addEventListener('click', (e)=>{
+    const x = e.clientX, y = e.clientY;
+    let target = null, minD = 20;
+    for(const h of hosts){
+      const d = Math.hypot(h.x-x, h.y-y);
+      if(d<minD && h.state==='infected'){ minD=d; target=h; }
+    }
+    if(target) coughAt(target);
+  });
+
+  // spacebar cough: if selected, cough selected; else nearest infected to center
+  window.addEventListener('keydown', (e)=>{
+    if(e.code !== 'Space') return;
+    let target = selectedInfected;
+    if(!target){
+      let minD = Infinity;
+      const cx = W()/2, cy = H()/2;
+      for(const h of hosts){
+        if(h.state==='infected'){
+          const d = Math.hypot(h.x-cx, h.y-cy);
+          if(d < minD){ minD = d; target = h; }
+        }
+      }
+    }
+    if(target) coughAt(target);
+  });
+
+  function animate(now){
+    const dt = now - lastTime || 16;
+    lastTime = now;
+
+    // gatherings
+    if(now > nextGather) triggerGather(now);
+
+    // determine hour for schedule
+    const t = (now - simStart) % DAY_MS;
+    const hour = Math.floor((t/DAY_MS)*24);
+
+    for(const h of hosts){
+      if(h.gatherUntil && h.gatherUntil > now){
+        // stay at gathering dest
+      } else {
+        h.gatherUntil = 0;
+        if(hour>=8 && hour<18){ h.setDestination(h.work.x, h.work.y); }
+        else{ h.setDestination(h.home.x, h.home.y); }
+      }
+      h.step(dt);
+    }
+
+    checkContacts();
+    for(const h of hosts) h.commit();
+    updateClock(now);
+    rafId = requestAnimationFrame(animate);
+  }
+
+  function onResize(){
+    for(const h of hosts){ h.x = Math.max(0, Math.min(W(), h.x)); h.y = Math.max(0, Math.min(H(), h.y)); }
+  }
+
+  function start(){
+    buildHosts();
+    window.addEventListener('resize', onResize);
+    lastTime = performance.now();
+    simStart = performance.now();
+    rafId = requestAnimationFrame(animate);
+  }
+
+  start();
+})();
+</script>
+</body>
+</html>
